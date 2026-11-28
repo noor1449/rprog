@@ -1,0 +1,157 @@
+---
+title: "Predicting Barbell Lifting Manner Using Accelerometer Data"
+author: "Noor Ul Iman"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, cache = TRUE)
+```
+
+## 1. Executive Summary & Data Preparation
+
+This report predicts exercise execution manner (`classe`, where `A` is proper execution and `B` through `E` represent common errors) using sensor measurements from the belt, forearm, arm, and dumbbell of six participants performing unilateral dumbbell biceps curls.
+
+```{r load-clean}
+library(caret)
+library(randomForest)
+library(rpart)
+library(ggplot2)
+
+train_url <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv"
+test_url  <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv"
+train_file <- "pml-training.csv"
+test_file  <- "pml-testing.csv"
+
+if (!file.exists(train_file)) {
+  download.file(train_url, destfile = train_file, mode = "wb")
+}
+if (!file.exists(test_file)) {
+  download.file(test_url, destfile = test_file, mode = "wb")
+}
+
+raw_train <- read.csv(train_file, na.strings = c("NA", "", "#DIV/0!"))
+raw_test  <- read.csv(test_file,  na.strings = c("NA", "", "#DIV/0!"))
+
+# Remove index, subject name, timestamps, and window columns (first 7 columns)
+meta_cols <- 1:7
+train_sub <- raw_train[, -meta_cols]
+test_sub  <- raw_test[, -meta_cols]
+
+# Keep columns with zero missing values in the training set
+complete_cols <- colSums(is.na(train_sub)) == 0
+train_clean <- train_sub[, complete_cols]
+train_clean$classe <- factor(train_clean$classe)
+
+pred_names <- setdiff(names(train_clean), "classe")
+test_clean <- test_sub[, pred_names]
+
+# Drop near-zero variance columns
+nzv <- nearZeroVar(train_clean[, pred_names], saveMetrics = TRUE)
+keep_preds <- rownames(nzv)[!nzv$nzv]
+train_clean <- train_clean[, c(keep_preds, "classe")]
+test_clean  <- test_clean[, keep_preds]
+
+dim(train_clean)
+table(train_clean$classe)
+```
+
+### Data Cleaning Rationale
+* **Dropping metadata (`1:7`):** Index (`X`), `user_name`, timestamps, and window indicators (`new_window`, `num_window`) identify recording sessions rather than generalizable movement patterns.
+* **Removing sparse summary columns:** Summary variables (`kurtosis_*`, `skewness_*`, `max_*`, `min_*`, `amplitude_*`, `var_*`, `avg_*`, `stddev_*`) are mostly `NA` or `#DIV/0!` on non-window rows. Keeping complete per-sample sensor predictors retains `r length(keep_preds)` features across `r nrow(train_clean)` observations.
+
+## 2. Exploratory Data Analysis
+
+```{r eda-class-dist, fig.width=8, fig.height=4, fig.cap="Figure 1: Distribution of classe labels in the cleaned training set."}
+ggplot(train_clean, aes(x = classe, fill = classe)) +
+  geom_bar() +
+  labs(
+    title = "Distribution of Exercise Execution Classes (classe)",
+    x = "Execution Manner (classe)",
+    y = "Count"
+  ) +
+  theme_minimal() +
+  guides(fill = "none")
+```
+
+```{r eda-features, fig.width=8, fig.height=4.5, fig.cap="Figure 2: Sensor distributions across classe categories."}
+featurePlot(
+  x = train_clean[, c("roll_belt", "pitch_forearm", "gyros_dumbbell_y")],
+  y = train_clean$classe,
+  plot = "box",
+  scales = list(y = list(relation = "free"), x = list(rot = 45)),
+  layout = c(3, 1)
+)
+```
+
+## 3. Cross-Validation & Model Building
+
+We partition `train_clean` into a **70% training set** (`build_set`) and a **30% holdout validation set** (`val_set`), using **5-fold cross-validation** inside `caret::train()`.
+
+* **Decision Tree (`rpart`):** Fast baseline classifier.
+* **Random Forest (`rf`):** Primary model suited for non-linear interactions across multi-axis sensor readings without manual feature scaling.
+
+```{r fit-models}
+set.seed(12345)
+in_build <- createDataPartition(train_clean$classe, p = 0.70, list = FALSE)
+build_set <- train_clean[in_build, ]
+val_set   <- train_clean[-in_build, ]
+
+cv_ctrl <- trainControl(method = "cv", number = 5)
+
+set.seed(12345)
+mod_rpart <- train(classe ~ ., data = build_set, method = "rpart", trControl = cv_ctrl)
+
+set.seed(12345)
+mod_rf <- train(
+  classe ~ .,
+  data = build_set,
+  method = "rf",
+  trControl = cv_ctrl,
+  ntree = 250,
+  importance = TRUE
+)
+
+pred_rpart <- predict(mod_rpart, newdata = val_set)
+pred_rf    <- predict(mod_rf, newdata = val_set)
+
+cm_rpart <- confusionMatrix(pred_rpart, val_set$classe)
+cm_rf    <- confusionMatrix(pred_rf, val_set$classe)
+
+acc_rpart <- cm_rpart$overall["Accuracy"]
+acc_rf    <- cm_rf$overall["Accuracy"]
+oer_rf    <- 1 - acc_rf
+
+c(
+  rpart_accuracy = round(acc_rpart, 4),
+  rf_accuracy = round(acc_rf, 4),
+  rf_expected_out_of_sample_error = round(oer_rf, 4)
+)
+```
+
+```{r rf-oob-error, fig.width=8, fig.height=4, fig.cap="Figure 3: Random Forest error rate as trees are added."}
+plot(mod_rf$finalModel, main = "Random Forest Error vs. Number of Trees")
+```
+
+### Expected Out-of-Sample Error
+On the held-out `val_set` (`30%` of training data), the Random Forest model achieves **`r round(acc_rf * 100, 2)`%** accuracy, giving an estimated **out-of-sample error rate of `r round(oer_rf * 100, 2)`%** (`1 - Accuracy`).
+
+## 4. Test Set Predictions (20 Cases)
+
+```{r predict-test}
+test_pred <- predict(mod_rf, newdata = test_clean)
+results_20 <- data.frame(
+  problem_id = raw_test$problem_id,
+  prediction = as.character(test_pred)
+)
+results_20
+```
+
+## 5. Attribution & Reproducibility
+
+Dataset and activity definitions are from Velloso et al. (2013), *Qualitative Activity Recognition of Weight Lifting Exercises* (Groupware@LES, PUC-Rio). Render this file with `rmarkdown::render("index.Rmd")` to generate the HTML report for GitHub (`gh-pages`).
